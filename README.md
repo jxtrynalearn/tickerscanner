@@ -1,71 +1,46 @@
-# Ticker Scanner — free personal prototype
+# Market Desk (`ticker_scanner_free`)
 
-A local Streamlit app for US stocks. It displays historical price charts, available valuation ratios, company metadata, and financial statements.
+A local equity research and valuation prototype built with Streamlit, Plotly, `yfinance`, and `pandas`. It provides interactive candlestick charts with toggleable technical indicators, quarterly fundamental snapshots, valuation ratios, financial statements, and a 5-year Discounted Cash Flow (DCF) model[cite: 2, 3].
+
+## Features
+
+- **Interactive Price Chart & Indicators:** Candlestick chart with timeframe selection (`1 month` to `Max`), manual cache refresh, and toggleable overlays/panes including **Volume**, **SMA 20**, **SMA 50**, **SMA 200**, **EMA 20**, **Bollinger Bands**, **RSI (14)**, and **MACD**.
+- **Market Overview:** Latest price with daily percentage change, market capitalization, and company sector/industry/exchange metadata[cite: 2].
+- **Overview Tab:** Quarterly fundamentals summary table with recent periods plus Quarter-over-Quarter (QoQ) and Year-over-Year (YoY) changes (including approximate Free Cash Flow)[cite: 2].
+- **Price & Ratios Tab:** Valuation and market metrics including Trailing P/E, Forward P/E, P/B, P/S, Trailing EPS, ROE, Profit Margin, Dividend Yield, 52-week high/low, and Beta[cite: 2].
+- **Financial Statements Tab:** Quarterly income statement, quarterly balance sheet, quarterly cash flow statement, and annual income statement[cite: 2].
+- **DCF Model Tab:** Editable 5-year Free Cash Flow projection and valuation calculator covering starting revenue, revenue growth, operating margin, tax rate, D&A %, CapEx %, net working capital change %, WACC, terminal growth rate, diluted shares, and net debt[cite: 2].
 
 ## Requirements
-- Windows 10/11
-- Python 3.11 or 3.12 recommended
-- Internet connection for public data sources
-- No paid API key required
 
-## Install on Windows
+- **OS:** Windows 10/11
+- **Python:** Python 3.12 recommended (for prebuilt binary wheel compatibility)
+- **Network:** Internet connection for fetching market data via `yfinance`
+- **API Keys:** None required for basic market data and DCF calculations
 
-Open PowerShell in this folder:
+## Setup & Run on Windows (Python 3.12)
 
-```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
+Using **Python 3.12**, `--only-binary=:all:`, and `python -m streamlit run app.py` helps avoid Python 3.14 source-build fallbacks (such as `meson.exe`) and avoids invoking `streamlit.exe` wrappers directly under Windows Smart App Control[cite: 2, 4].
+
+1. **Install Python 3.12 (if not already installed):**
+
+   ```bat
+   py install 3.12
+   py -3.12 --version
+
+
+## initial start 
+cd C:\Projects\tickerscan
+py -3.12 -m venv .venv
+.venv\Scripts\activate
 python -m pip install --upgrade pip
-pip install -r requirements.txt
-streamlit run app.py
-```
+python -m pip install --only-binary=:all: -r ticker_scanner_free\requirements.txt
+cd C:\Projects\tickerscan\ticker_scanner_free
+python -m streamlit run app.py
 
-If PowerShell blocks activation, use Command Prompt instead:
 
-```bat
-.venv\Scripts\activate.bat
-pip install -r requirements.txt
-streamlit run app.py
-```
-
-Streamlit will open a local browser page, usually at `http://localhost:8501`.
-
-## Use
-- Enter a US ticker in the left sidebar, e.g. AAPL, MSFT, NVDA, KO.
-- Select chart history.
-- Use Refresh data to clear the cache and request data again.
-- Financial statement tabs show whatever yfinance currently returns.
-
-## Add local AI with Ollama (optional, still no paid API)
-1. Install Ollama from https://ollama.com/download
-2. In PowerShell, download a small model, e.g.:
-
-   ```powershell
-   ollama pull qwen2.5:3b
-   ```
-
-   With 16 GB RAM, a 3B or 7B quantized model is a sensible starting point; 7B may be slower depending on CPU/GPU. Keep some RAM free for Streamlit and your browser.
-3. Keep Ollama running. Check it with:
-
-   ```powershell
-   ollama list
-   ```
-4. The Python package `ollama` is included in requirements. To test local generation:
-
-   ```powershell
-   python -c "import ollama; print(ollama.chat(model='qwen2.5:3b', messages=[{'role':'user','content':'Explain P/E ratio in two sentences.'}])['message']['content'])"
-   ```
-
-Ollama inference runs locally, so there is no per-token API fee. Model downloads use disk space and internet bandwidth. Model performance and output quality vary.
-
-## Free data limitations
-- `yfinance` is an unofficial interface and not an official Yahoo Finance API.
-- Some ratios or statement rows may be missing or provider definitions can change.
-- This is not a real-time market terminal. Verify important numbers using SEC filings or company investor-relations reports.
-- Free availability does not automatically grant rights to redistribute data; this project is intended for personal use.
-
-## Next features
-1. AI earnings summary from text you provide or permitted public filings.
-2. DCF calculator with manual assumptions first.
-3. Local AI to propose assumptions; Python formulas calculate the valuation.
-4. DCA backtest using historical prices and documented dividend/fee assumptions.
+## subsequent 
+cd C:\Projects\tickerscan\ticker_scanner_free (into project file)
+call ..\.venv\Scripts\activate.bat
+Turn off SAC
+python -m streamlit run app.py
