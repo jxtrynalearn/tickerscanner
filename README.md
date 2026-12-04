@@ -34,12 +34,12 @@ py -3.12 --version
 Run these commands in Command Prompt (`cmd`) to create the virtual environment, install dependencies, and start the app:
 
 ```bat
-cd C:\Projects\tickerscan
+cd file path
 py -3.12 -m venv .venv
 .venv\Scripts\activate
 python -m pip install --upgrade pip
 python -m pip install --only-binary=:all: -r ticker_scanner_free\requirements.txt
-cd C:\Projects\tickerscan\ticker_scanner_free
+cd file path
 python -m streamlit run app.py
 ```
 
@@ -51,7 +51,7 @@ To launch the app again later:
 2. Open Command Prompt (`cmd`) and run:
 
 ```bat
-cd C:\Projects\tickerscan\ticker_scanner_free
+cd file path
 call ..\.venv\Scripts\activate.bat
 python -m streamlit run app.py
 ```
