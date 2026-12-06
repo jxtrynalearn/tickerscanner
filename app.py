@@ -1,6 +1,5 @@
 import json
 from html import escape
-from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
@@ -11,7 +10,8 @@ import yfinance as yf
 st.set_page_config(page_title="Ticker Scanner", page_icon="📈", layout="wide")
 
 # TradingView-inspired dark terminal styling
-st.markdown("""
+st.markdown(
+    """
 <style>
 :root { --tv-bg:#131722; --tv-panel:#1e222d; --tv-border:#2a2e39; --tv-text:#d1d4dc; --tv-muted:#787b86; --tv-green:#089981; --tv-red:#f23645; }
 .stApp { background:var(--tv-bg); color:var(--tv-text); }
@@ -35,9 +35,14 @@ p, label, .stMarkdown { color:var(--tv-text); }
 .tv-tag { color:#787b86; font-size:.76rem; }
 .tv-symbol { font-size:1.55rem; font-weight:700; color:#f0f3fa; margin:0; }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 
+# ==============================================================================
+# Data Fetching & Formatting Helpers
+# ==============================================================================
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_ticker_data(ticker: str, period: str, interval: str):
     stock = yf.Ticker(ticker)
@@ -45,32 +50,64 @@ def fetch_ticker_data(ticker: str, period: str, interval: str):
     fetch_interval = "1h" if interval == "4h" else interval
     history = stock.history(period=period, interval=fetch_interval, auto_adjust=False)
     if history is not None and not history.empty and interval == "4h":
-        history = history.resample("4h").agg({
-            "Open": "first", "High": "max", "Low": "min",
-            "Close": "last", "Volume": "sum",
-        }).dropna(subset=["Open", "High", "Low", "Close"])
+        history = (
+            history.resample("4h")
+            .agg({
+                "Open": "first",
+                "High": "max",
+                "Low": "min",
+                "Close": "last",
+                "Volume": "sum",
+            })
+            .dropna(subset=["Open", "High", "Low", "Close"])
+        )
+
     info = {}
     try:
         info = stock.info or {}
     except Exception:
         pass
+
     try:
         income = stock.quarterly_income_stmt
     except Exception:
         income = pd.DataFrame()
+
     try:
         balance = stock.quarterly_balance_sheet
     except Exception:
         balance = pd.DataFrame()
+
     try:
         cashflow = stock.quarterly_cashflow
     except Exception:
         cashflow = pd.DataFrame()
+
     try:
         annual_income = stock.income_stmt
     except Exception:
         annual_income = pd.DataFrame()
-    return history, info, income, balance, cashflow, annual_income
+
+    try:
+        annual_balance = stock.balance_sheet
+    except Exception:
+        annual_balance = pd.DataFrame()
+
+    try:
+        annual_cashflow = stock.cashflow
+    except Exception:
+        annual_cashflow = pd.DataFrame()
+
+    return (
+        history,
+        info,
+        income,
+        balance,
+        cashflow,
+        annual_income,
+        annual_balance,
+        annual_cashflow,
+    )
 
 
 def fmt_num(value, currency="$", decimals=2):
@@ -100,6 +137,17 @@ def fmt_large(value, currency="$"):
         return "N/A"
 
 
+def pick_scale_unit(values):
+    max_abs = float(np.nanmax(np.abs(values))) if len(values) else 0.0
+    if max_abs >= 1e9:
+        return 1e9, "B"
+    if max_abs >= 1e6:
+        return 1e6, "M"
+    if max_abs >= 1e3:
+        return 1e3, "K"
+    return 1.0, ""
+
+
 def first_present(info, *keys):
     for key in keys:
         value = info.get(key)
@@ -122,17 +170,22 @@ def safe_ratio(numerator, denominator):
         return None
 
 
-def display_statement(frame, title):
-    st.subheader(title)
-    if frame is None or frame.empty:
-        st.info("No statement data returned for this ticker.")
-        return
-    df = frame.copy()
-    df.columns = [pd.to_datetime(c).strftime("%Y-%m-%d") if not isinstance(c, str) else c for c in df.columns]
-    display_df = df.copy()
-    for col in display_df.columns:
-        display_df[col] = display_df[col].map(format_statement_value)
-    st.dataframe(display_df, use_container_width=True, height=380)
+def get_dividend_yield_pct(info, fallback_price=None):
+    # yfinance's dividendYield is already returned in percentage points (e.g. 0.31 -> 0.31%),
+    # with a rare decimal guard and fallback to dividendRate / price.
+    dy = first_present(info, "dividendYield")
+    if dy is not None:
+        try:
+            val = float(dy)
+            if np.isfinite(val):
+                return val * 100 if 0 < val < 0.05 else val
+        except (TypeError, ValueError):
+            pass
+
+    rate = first_present(info, "dividendRate", "trailingAnnualDividendRate")
+    price = first_present(info, "currentPrice", "regularMarketPrice") or fallback_price
+    ratio = safe_ratio(rate, price)
+    return ratio * 100 if ratio is not None else None
 
 
 def format_statement_value(value, label=None):
@@ -151,17 +204,38 @@ def format_statement_value(value, label=None):
         return str(value)
 
 
-def statement_value(frame, possible_names):
+def display_statement(frame, title):
+    st.subheader(title)
     if frame is None or frame.empty:
-        return None
+        st.info("No statement data returned for this ticker.")
+        return
+    df = frame.copy()
+    df.columns = [
+        pd.to_datetime(c).strftime("%Y-%m-%d") if not isinstance(c, str) else c
+        for c in df.columns
+    ]
+    display_df = df.copy()
+    for col in display_df.columns:
+        display_df[col] = display_df[col].map(format_statement_value)
+    st.dataframe(display_df, use_container_width=True, height=380)
+
+
+def statement_series(frame, possible_names):
+    if frame is None or frame.empty:
+        return pd.Series(dtype=float)
     lookup = {str(index).strip().lower(): index for index in frame.index}
     for name in possible_names:
         original = lookup.get(name.lower())
         if original is not None:
             values = pd.to_numeric(frame.loc[original], errors="coerce").dropna()
             if not values.empty:
-                return float(values.iloc[0])
-    return None
+                return values
+    return pd.Series(dtype=float)
+
+
+def statement_value(frame, possible_names):
+    s = statement_series(frame, possible_names)
+    return float(s.iloc[0]) if not s.empty else None
 
 
 def quarterly_series(frame, possible_names, periods=5):
@@ -192,12 +266,40 @@ def build_value_investor_table(q_income, q_balance, q_cashflow):
         ("Revenue", q_income, ["Total Revenue", "Operating Revenue", "Revenue"], "money"),
         ("Gross profit", q_income, ["Gross Profit"], "money"),
         ("Operating income", q_income, ["Operating Income", "Operating Income or Loss"], "money"),
-        ("Net income", q_income, ["Net Income", "Net Income Common Stockholders", "Net Income From Continuing Operation Net Minority Interest"], "money"),
+        (
+            "Net income",
+            q_income,
+            [
+                "Net Income",
+                "Net Income Common Stockholders",
+                "Net Income From Continuing Operation Net Minority Interest",
+            ],
+            "money",
+        ),
         ("Diluted EPS", q_income, ["Diluted EPS", "Diluted EPS Continuing Operations"], "per_share"),
-        ("Operating cash flow", q_cashflow, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities", "Total Cash From Operating Activities"], "money"),
+        (
+            "Operating cash flow",
+            q_cashflow,
+            [
+                "Operating Cash Flow",
+                "Cash Flow From Continuing Operating Activities",
+                "Total Cash From Operating Activities",
+            ],
+            "money",
+        ),
         ("Capital expenditure", q_cashflow, ["Capital Expenditure", "Capital Expenditures"], "money"),
-        ("Cash & equivalents", q_balance, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"], "money"),
-        ("Total debt", q_balance, ["Total Debt", "Long Term Debt And Capital Lease Obligation"], "money"),
+        (
+            "Cash & equivalents",
+            q_balance,
+            ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
+            "money",
+        ),
+        (
+            "Total debt",
+            q_balance,
+            ["Total Debt", "Long Term Debt And Capital Lease Obligation"],
+            "money",
+        ),
         ("Current assets", q_balance, ["Current Assets"], "money"),
         ("Current liabilities", q_balance, ["Current Liabilities"], "money"),
     ]
@@ -207,12 +309,21 @@ def build_value_investor_table(q_income, q_balance, q_cashflow):
         series = quarterly_series(frame, aliases)
         series_by_metric[label] = (series, kind)
         all_periods.update(series.index.tolist())
+
     all_periods_sorted = sorted(all_periods, reverse=True)
     periods = all_periods_sorted[:4]
     if not periods:
         return pd.DataFrame()
 
-    ocf = quarterly_series(q_cashflow, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities", "Total Cash From Operating Activities"], periods=8)
+    ocf = quarterly_series(
+        q_cashflow,
+        [
+            "Operating Cash Flow",
+            "Cash Flow From Continuing Operating Activities",
+            "Total Cash From Operating Activities",
+        ],
+        periods=8,
+    )
     capex = quarterly_series(q_cashflow, ["Capital Expenditure", "Capital Expenditures"], periods=8)
     fcf_values = {}
     for period in set(ocf.index).union(capex.index):
@@ -222,11 +333,16 @@ def build_value_investor_table(q_income, q_balance, q_cashflow):
             fcf_values[period] = float(operating) - abs(float(expenditure))
         elif pd.notna(operating):
             fcf_values[period] = float(operating)
-    series_by_metric["Free cash flow (approx.)"] = (pd.Series(fcf_values, dtype=float).sort_index(ascending=False).head(5), "money")
+
+    series_by_metric["Free cash flow (approx.)"] = (
+        pd.Series(fcf_values, dtype=float).sort_index(ascending=False).head(5),
+        "money",
+    )
 
     rows = []
-    for label, _, _, _ in specs:
-        series, kind = series_by_metric[label]
+    ordered_labels = [s[0] for s in specs] + ["Free cash flow (approx.)"]
+    for label in ordered_labels:
+        series, _ = series_by_metric[label]
         row = {"Metric": label}
         for period in periods:
             value = series.get(period, np.nan)
@@ -235,31 +351,132 @@ def build_value_investor_table(q_income, q_balance, q_cashflow):
         previous = series.get(periods[1], np.nan) if len(periods) > 1 else np.nan
         year_ago_period = all_periods_sorted[4] if len(all_periods_sorted) > 4 else None
         year_ago = series.get(year_ago_period, np.nan) if year_ago_period else np.nan
-        row["QoQ change"] = ("—" if pd.isna(current) or pd.isna(previous) else (f"{(current / previous - 1) * 100:+.1f}%" if previous > 0 else "n/m"))
-        row["YoY change"] = ("—" if pd.isna(current) or pd.isna(year_ago) else (f"{(current / year_ago - 1) * 100:+.1f}%" if year_ago > 0 else "n/m"))
+        row["QoQ change"] = (
+            "—"
+            if pd.isna(current) or pd.isna(previous)
+            else (f"{(current / previous - 1) * 100:+.1f}%" if previous > 0 else "n/m")
+        )
+        row["YoY change"] = (
+            "—"
+            if pd.isna(current) or pd.isna(year_ago)
+            else (f"{(current / year_ago - 1) * 100:+.1f}%" if year_ago > 0 else "n/m")
+        )
         rows.append(row)
-    series, _ = series_by_metric["Free cash flow (approx.)"]
-    row = {"Metric": "Free cash flow (approx.)"}
-    for period in periods:
-        value = series.get(period, np.nan)
-        row[period] = format_statement_value(value, "Free cash flow") if pd.notna(value) else "—"
-    current = series.get(periods[0], np.nan)
-    previous = series.get(periods[1], np.nan) if len(periods) > 1 else np.nan
-    year_ago_period = all_periods_sorted[4] if len(all_periods_sorted) > 4 else None
-    year_ago = series.get(year_ago_period, np.nan) if year_ago_period else np.nan
-    row["QoQ change"] = "—" if pd.isna(current) or pd.isna(previous) else (f"{(current / previous - 1) * 100:+.1f}%" if previous > 0 else "n/m")
-    row["YoY change"] = "—" if pd.isna(current) or pd.isna(year_ago) else (f"{(current / year_ago - 1) * 100:+.1f}%" if year_ago > 0 else "n/m")
-    rows.append(row)
+
     return pd.DataFrame(rows).set_index("Metric")
 
 
-# Header section
+# ==============================================================================
+# Reverse DCF Solver Helpers
+# ==============================================================================
+def simulate_reverse_dcf(
+    g_rev,
+    start_rev,
+    op_margin,
+    tax_rate,
+    da_pct,
+    capex_pct,
+    nwc_pct,
+    wacc,
+    term_g,
+    net_debt,
+    shares,
+    years=5,
+):
+    prev_rev = float(start_rev)
+    pv_fcf_sum = 0.0
+    rows = []
+
+    for yr in range(1, years + 1):
+        rev = prev_rev * (1.0 + g_rev)
+        ebit = rev * op_margin
+        taxes = max(ebit, 0.0) * tax_rate
+        da = rev * da_pct
+        capex = rev * capex_pct
+        dnwc = (rev - prev_rev) * nwc_pct
+        fcf = ebit - taxes + da - capex - dnwc
+        disc = 1.0 / ((1.0 + wacc) ** yr)
+        pv_fcf = fcf * disc
+        pv_fcf_sum += pv_fcf
+
+        rows.append({
+            "Forecast year": f"Year {yr}",
+            "Revenue": rev,
+            "Operating income (EBIT)": ebit,
+            "Capital expenditure": capex,
+            "Free cash flow": fcf,
+            "Discount factor": disc,
+            "Present value of FCF": pv_fcf,
+        })
+        prev_rev = rev
+
+    terminal_fcf = rows[-1]["Free cash flow"] * (1.0 + term_g)
+    terminal_value = terminal_fcf / (wacc - term_g)
+    pv_terminal_value = terminal_value / ((1.0 + wacc) ** years)
+    enterprise_value = pv_fcf_sum + pv_terminal_value
+    equity_value = enterprise_value - net_debt
+    implied_price = (equity_value / shares) if shares > 0 else 0.0
+
+    return implied_price, enterprise_value, pv_fcf_sum, pv_terminal_value, rows
+
+
+def solve_implied_rev_cagr(
+    target_price,
+    start_rev,
+    op_margin,
+    tax_rate,
+    da_pct,
+    capex_pct,
+    nwc_pct,
+    wacc,
+    term_g,
+    net_debt,
+    shares,
+    years=5,
+):
+    def price_at(g):
+        return simulate_reverse_dcf(
+            g, start_rev, op_margin, tax_rate, da_pct, capex_pct, nwc_pct, wacc, term_g, net_debt, shares, years
+        )[0]
+
+    low, high = -0.40, 0.80
+    p_low = price_at(low)
+    p_high = price_at(high)
+    if not np.isfinite(p_low) or not np.isfinite(p_high):
+        return None
+
+    if (p_low - target_price) * (p_high - target_price) > 0:
+        grid = np.linspace(-0.50, 1.50, 201)
+        diffs = [price_at(g) - target_price for g in grid]
+        for i in range(len(grid) - 1):
+            if diffs[i] == 0:
+                return float(grid[i])
+            if diffs[i] * diffs[i + 1] < 0:
+                low, high = float(grid[i]), float(grid[i + 1])
+                break
+        else:
+            return None
+
+    for _ in range(120):
+        mid = 0.5 * (low + high)
+        diff = price_at(mid) - target_price
+        if abs(diff) < 1e-6 or (high - low) < 1e-7:
+            return mid
+        if (price_at(low) - target_price) * diff <= 0:
+            high = mid
+        else:
+            low = mid
+    return 0.5 * (low + high)
+
+
+# ==============================================================================
+# Header & Controls
+# ==============================================================================
 st.markdown(
     "<div class='tv-topbar'><div><div class='tv-brand'>◈ MARKET DESK</div><div class='tv-tag'>EQUITY RESEARCH WORKSPACE</div></div><div class='tv-tag'>MARKET DATA · FUNDAMENTALS · VALUATION</div></div>",
     unsafe_allow_html=True,
 )
 
-# Main control toolbar (Ticker, Timeframe, Indicators Toggle)
 c_ticker, c_interval, c_period, c_indicators, c_refresh = st.columns([1.15, 1.0, 1.35, 3.8, 0.8])
 
 with c_ticker:
@@ -267,19 +484,51 @@ with c_ticker:
 
 with c_interval:
     interval_label = st.selectbox(
-        "Candle", ["15 min", "30 min", "1 hour", "4 hours", "1 day", "1 week"],
-        index=4, label_visibility="collapsed",
-        help="Candle interval. Intraday history is limited by Yahoo Finance."
+        "Candle",
+        ["15 min", "30 min", "1 hour", "4 hours", "1 day", "1 week"],
+        index=4,
+        label_visibility="collapsed",
+        help="Candle interval. Intraday history is limited by Yahoo Finance.",
     )
-    interval_map = {"15 min": "15m", "30 min": "30m", "1 hour": "1h", "4 hours": "4h", "1 day": "1d", "1 week": "1wk"}
+    interval_map = {
+        "15 min": "15m",
+        "30 min": "30m",
+        "1 hour": "1h",
+        "4 hours": "4h",
+        "1 day": "1d",
+        "1 week": "1wk",
+    }
 
 with c_period:
-    period_options = ["5 days", "1 month", "3 months", "6 months", "1 year", "2 years", "5 years", "10 years", "Max"]
+    period_options = [
+        "5 days",
+        "1 month",
+        "3 months",
+        "6 months",
+        "1 year",
+        "2 years",
+        "5 years",
+        "10 years",
+        "Max",
+    ]
     period_label = st.selectbox(
-        "History", period_options, index=4, label_visibility="collapsed",
-        help="Amount of historical data to display."
+        "History",
+        period_options,
+        index=4,
+        label_visibility="collapsed",
+        help="Amount of historical data to display.",
     )
-    period_map = {"5 days": "5d", "1 month": "1mo", "3 months": "3mo", "6 months": "6mo", "1 year": "1y", "2 years": "2y", "5 years": "5y", "10 years": "10y", "Max": "max"}
+    period_map = {
+        "5 days": "5d",
+        "1 month": "1mo",
+        "3 months": "3mo",
+        "6 months": "6mo",
+        "1 year": "1y",
+        "2 years": "2y",
+        "5 years": "5y",
+        "10 years": "10y",
+        "Max": "max",
+    }
 
 with c_indicators:
     selected_indicators = st.multiselect(
@@ -287,13 +536,12 @@ with c_indicators:
         options=["Volume", "SMA 20", "SMA 50", "SMA 200", "EMA 20", "Bollinger Bands", "RSI (14)", "MACD"],
         default=["Volume"],
         label_visibility="collapsed",
-        placeholder="Select technical indicators..."
+        placeholder="Select technical indicators...",
     )
 
 with c_refresh:
     refresh = st.button("Refresh", use_container_width=True)
 
-# Parse multiselect toggles
 show_volume = "Volume" in selected_indicators
 show_sma20 = "SMA 20" in selected_indicators
 show_sma50 = "SMA 50" in selected_indicators
@@ -314,15 +562,20 @@ try:
     with st.spinner(f"Loading {ticker} data…"):
         requested_period = period_map[period_label]
         interval = interval_map[interval_label]
-        # Intraday Yahoo history is restricted: 15m/30m are limited to about 1 month,
-        # while hourly/4-hour candles are limited to about 2 years.
         if interval in ("15m", "30m") and requested_period not in ("5d", "1mo"):
             requested_period = "1mo"
         elif interval in ("1h", "4h") and requested_period in ("5y", "10y", "max"):
             requested_period = "2y"
-        hist, info, q_income, q_balance, q_cashflow, annual_income = fetch_ticker_data(
-            ticker, requested_period, interval
-        )
+        (
+            hist,
+            info,
+            q_income,
+            q_balance,
+            q_cashflow,
+            annual_income,
+            annual_balance,
+            annual_cashflow,
+        ) = fetch_ticker_data(ticker, requested_period, interval)
 except Exception as exc:
     st.error(f"Could not load data for {ticker}: {exc}")
     st.stop()
@@ -347,9 +600,15 @@ last_close = first_present(info, "currentPrice", "regularMarketPrice")
 if last_close is None:
     last_close = hist["Close"].dropna().iloc[-1] if not hist["Close"].dropna().empty else None
 prev_close = hist["Close"].dropna().iloc[-2] if len(hist["Close"].dropna()) > 1 else None
-change_pct = safe_ratio(float(last_close) - float(prev_close), float(prev_close)) * 100 if last_close is not None and prev_close not in (None, 0) else None
+change_pct = (
+    safe_ratio(float(last_close) - float(prev_close), float(prev_close)) * 100
+    if last_close is not None and prev_close not in (None, 0)
+    else None
+)
 
-# Calculations for chart
+# ==============================================================================
+# Chart & Technical Indicators
+# ==============================================================================
 chart_hist = hist.copy()
 close = pd.to_numeric(chart_hist["Close"], errors="coerce")
 
@@ -371,19 +630,21 @@ st.markdown("### Chart · Price action")
 chart_left, chart_right = st.columns([2.6, 1])
 with chart_left:
     fig = go.Figure()
-    fig.add_trace(go.Candlestick(
-        x=chart_hist.index,
-        open=chart_hist["Open"],
-        high=chart_hist["High"],
-        low=chart_hist["Low"],
-        close=chart_hist["Close"],
-        name=ticker,
-        increasing_line_color="#089981",
-        increasing_fillcolor="#089981",
-        decreasing_line_color="#f23645",
-        decreasing_fillcolor="#f23645",
-        whiskerwidth=0.4,
-    ))
+    fig.add_trace(
+        go.Candlestick(
+            x=chart_hist.index,
+            open=chart_hist["Open"],
+            high=chart_hist["High"],
+            low=chart_hist["Low"],
+            close=chart_hist["Close"],
+            name=ticker,
+            increasing_line_color="#089981",
+            increasing_fillcolor="#089981",
+            decreasing_line_color="#f23645",
+            decreasing_fillcolor="#f23645",
+            whiskerwidth=0.4,
+        )
+    )
     overlay_colors = {
         "SMA 20": "#2962ff",
         "SMA 50": "#f59e0b",
@@ -395,19 +656,21 @@ with chart_left:
     for indicator, color in overlay_colors.items():
         if indicator in chart_hist.columns:
             is_bb = indicator.startswith("BB ")
-            fig.add_trace(go.Scatter(
-                x=chart_hist.index,
-                y=chart_hist[indicator],
-                mode="lines",
-                name=indicator,
-                line=dict(
-                    width=1.25 if is_bb else 1.6,
-                    color=color,
-                    dash="dot" if is_bb else "solid",
-                ),
-                opacity=0.75 if is_bb else 0.95,
-                connectgaps=False,
-            ))
+            fig.add_trace(
+                go.Scatter(
+                    x=chart_hist.index,
+                    y=chart_hist[indicator],
+                    mode="lines",
+                    name=indicator,
+                    line=dict(
+                        width=1.25 if is_bb else 1.6,
+                        color=color,
+                        dash="dot" if is_bb else "solid",
+                    ),
+                    opacity=0.75 if is_bb else 0.95,
+                    connectgaps=False,
+                )
+            )
     fig.update_layout(
         height=400,
         margin=dict(l=8, r=12, t=12, b=8),
@@ -435,16 +698,19 @@ with chart_left:
 
     if show_volume and "Volume" in chart_hist.columns:
         vol_colors = np.where(
-            pd.to_numeric(chart_hist["Close"], errors="coerce") >= pd.to_numeric(chart_hist["Open"], errors="coerce"),
+            pd.to_numeric(chart_hist["Close"], errors="coerce")
+            >= pd.to_numeric(chart_hist["Open"], errors="coerce"),
             "rgba(8, 153, 129, 0.55)",
             "rgba(242, 54, 69, 0.55)",
         )
-        volume_fig = go.Figure(go.Bar(
-            x=chart_hist.index,
-            y=chart_hist["Volume"],
-            name="Volume",
-            marker_color=vol_colors,
-        ))
+        volume_fig = go.Figure(
+            go.Bar(
+                x=chart_hist.index,
+                y=chart_hist["Volume"],
+                name="Volume",
+                marker_color=vol_colors,
+            )
+        )
         volume_fig.update_layout(
             height=125,
             margin=dict(l=8, r=12, t=6, b=8),
@@ -461,19 +727,35 @@ with chart_left:
         delta = close.diff()
         gain = delta.clip(lower=0)
         loss = -delta.clip(upper=0)
-        avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-        avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+        avg_gain = gain.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
+        avg_loss = loss.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
         rs = avg_gain / avg_loss.replace(0, np.nan)
         rsi = 100 - (100 / (1 + rs))
         rsi = rsi.where(avg_loss != 0, 100)
-        rsi_fig = go.Figure(go.Scatter(
-            x=chart_hist.index,
-            y=rsi,
-            name="RSI 14",
-            line=dict(color="#a855f7", width=1.8),
-        ))
-        rsi_fig.add_hline(y=70, line_dash="dash", line_width=1, line_color="rgba(242, 54, 69, 0.7)", annotation_text="70", annotation_position="top left")
-        rsi_fig.add_hline(y=30, line_dash="dash", line_width=1, line_color="rgba(8, 153, 129, 0.7)", annotation_text="30", annotation_position="bottom left")
+        rsi_fig = go.Figure(
+            go.Scatter(
+                x=chart_hist.index,
+                y=rsi,
+                name="RSI 14",
+                line=dict(color="#a855f7", width=1.8),
+            )
+        )
+        rsi_fig.add_hline(
+            y=70,
+            line_dash="dash",
+            line_width=1,
+            line_color="rgba(242, 54, 69, 0.7)",
+            annotation_text="70",
+            annotation_position="top left",
+        )
+        rsi_fig.add_hline(
+            y=30,
+            line_dash="dash",
+            line_width=1,
+            line_color="rgba(8, 153, 129, 0.7)",
+            annotation_text="30",
+            annotation_position="bottom left",
+        )
         rsi_fig.update_layout(
             height=165,
             margin=dict(l=8, r=12, t=12, b=8),
@@ -481,7 +763,13 @@ with chart_left:
             paper_bgcolor="#1e222d",
             plot_bgcolor="#131722",
             xaxis=dict(showgrid=True, gridcolor="rgba(42,46,57,0.55)", zerolinecolor="#2a2e39"),
-            yaxis=dict(range=[0, 100], title="RSI", side="right", showgrid=True, gridcolor="rgba(42,46,57,0.55)"),
+            yaxis=dict(
+                range=[0, 100],
+                title="RSI",
+                side="right",
+                showgrid=True,
+                gridcolor="rgba(42,46,57,0.55)",
+            ),
             showlegend=False,
         )
         st.plotly_chart(rsi_fig, use_container_width=True)
@@ -492,11 +780,23 @@ with chart_left:
         macd_line = ema12 - ema26
         signal_line = macd_line.ewm(span=9, adjust=False, min_periods=9).mean()
         macd_histogram = macd_line - signal_line
-        hist_colors = np.where(macd_histogram >= 0, "rgba(8, 153, 129, 0.65)", "rgba(242, 54, 69, 0.65)")
+        hist_colors = np.where(
+            macd_histogram >= 0,
+            "rgba(8, 153, 129, 0.65)",
+            "rgba(242, 54, 69, 0.65)",
+        )
         macd_fig = go.Figure()
-        macd_fig.add_trace(go.Bar(x=chart_hist.index, y=macd_histogram, name="Histogram", marker_color=hist_colors))
-        macd_fig.add_trace(go.Scatter(x=chart_hist.index, y=macd_line, name="MACD", line=dict(color="#2962ff", width=1.7)))
-        macd_fig.add_trace(go.Scatter(x=chart_hist.index, y=signal_line, name="Signal", line=dict(color="#f59e0b", width=1.7)))
+        macd_fig.add_trace(
+            go.Bar(x=chart_hist.index, y=macd_histogram, name="Histogram", marker_color=hist_colors)
+        )
+        macd_fig.add_trace(
+            go.Scatter(x=chart_hist.index, y=macd_line, name="MACD", line=dict(color="#2962ff", width=1.7))
+        )
+        macd_fig.add_trace(
+            go.Scatter(
+                x=chart_hist.index, y=signal_line, name="Signal", line=dict(color="#f59e0b", width=1.7)
+            )
+        )
         macd_fig.add_hline(y=0, line_color="#434651", line_width=1)
         macd_fig.update_layout(
             height=185,
@@ -517,8 +817,13 @@ with chart_right:
     st.metric("Latest price", f"{price_val} {change_val}")
     st.metric("Market cap", fmt_large(first_present(info, "marketCap"), currency_symbol))
 
+# ==============================================================================
+# Tabs: Overview, Price & Ratios, Financial Statements, Reverse DCF
+# ==============================================================================
 st.divider()
-overview_tab, price_tab, statements_tab, dcf_tab = st.tabs(["Overview", "Price & Ratios", "Financial Statements", "DCF Model"])
+overview_tab, price_tab, statements_tab, dcf_tab = st.tabs(
+    ["Overview", "Price & Ratios", "Financial Statements", "Reverse DCF"]
+)
 
 with overview_tab:
     st.subheader("Quarterly fundamentals at a glance")
@@ -530,14 +835,18 @@ with overview_tab:
 
 with price_tab:
     st.subheader("Valuation and market ratios")
+    trailing_pe = first_present(info, "trailingPE")
+    forward_pe = first_present(info, "forwardPE")
+    div_yield_pct = get_dividend_yield_pct(info, fallback_price=last_close)
+
     metrics = [
-        ("P/E (TTM)", f"{float(info['trailingPE']):.2f}x" if info.get("trailingPE") is not None else "N/A"),
-        ("Forward P/E", f"{float(info['forwardPE']):.2f}x" if info.get("forwardPE") is not None else "N/A"),
-        ("Dividend yield", f"{float(info['dividendYield'])*100:.2f}%" if info.get("dividendYield") is not None else "N/A"),
+        ("P/E (TTM)", f"{float(trailing_pe):.2f}x" if trailing_pe is not None else "N/A"),
+        ("Forward P/E", f"{float(forward_pe):.2f}x" if forward_pe is not None else "N/A"),
+        ("Dividend yield", f"{div_yield_pct:.2f}%" if div_yield_pct is not None else "N/A"),
     ]
     for offset in range(0, len(metrics), 3):
         cols = st.columns(3)
-        for col, (label, value) in zip(cols, metrics[offset:offset + 3]):
+        for col, (label, value) in zip(cols, metrics[offset : offset + 3]):
             col.metric(label, value)
 
 with statements_tab:
@@ -548,12 +857,29 @@ with statements_tab:
         "Revenue": (q_income, ["Total Revenue", "Operating Revenue", "Revenue"]),
         "Gross profit": (q_income, ["Gross Profit"]),
         "Operating income": (q_income, ["Operating Income", "Operating Income or Loss"]),
-        "Net income": (q_income, ["Net Income", "Net Income Common Stockholders", "Net Income From Continuing Operation Net Minority Interest"]),
-        "Operating cash flow": (q_cashflow, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities", "Total Cash From Operating Activities"]),
+        "Net income": (
+            q_income,
+            [
+                "Net Income",
+                "Net Income Common Stockholders",
+                "Net Income From Continuing Operation Net Minority Interest",
+            ],
+        ),
+        "Operating cash flow": (
+            q_cashflow,
+            [
+                "Operating Cash Flow",
+                "Cash Flow From Continuing Operating Activities",
+                "Total Cash From Operating Activities",
+            ],
+        ),
         "Capital expenditure": (q_cashflow, ["Capital Expenditure", "Capital Expenditures"]),
         "Total assets": (q_balance, ["Total Assets"]),
         "Total debt": (q_balance, ["Total Debt", "Long Term Debt And Capital Lease Obligation"]),
-        "Cash & equivalents": (q_balance, ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"]),
+        "Cash & equivalents": (
+            q_balance,
+            ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
+        ),
     }
     chart_metric = st.selectbox("Select metric to visualize", list(chart_metric_options.keys()))
     chart_frame, chart_aliases = chart_metric_options[chart_metric]
@@ -569,22 +895,24 @@ with statements_tab:
             for v in values_m
         ]
         statement_chart = go.Figure()
-        statement_chart.add_trace(go.Bar(
-            x=chart_values.index,
-            y=values_m,
-            name=chart_metric,
-            width=0.88,
-            marker=dict(
-                color=bar_colors,
-                line=dict(color="rgba(147, 197, 253, 0.35)", width=1),
-            ),
-            customdata=qoq_pct.values,
-            hovertemplate=(
-                "<b>%{x}</b><br>"
-                f"{chart_metric}: %{{y:,.2f}}M<br>"
-                "QoQ: %{customdata:+.1f}%<extra></extra>"
-            ),
-        ))
+        statement_chart.add_trace(
+            go.Bar(
+                x=chart_values.index,
+                y=values_m,
+                name=chart_metric,
+                width=0.88,
+                marker=dict(
+                    color=bar_colors,
+                    line=dict(color="rgba(147, 197, 253, 0.35)", width=1),
+                ),
+                customdata=qoq_pct.values,
+                hovertemplate=(
+                    "<b>%{x}</b><br>"
+                    f"{chart_metric}: %{{y:,.2f}}M<br>"
+                    "QoQ: %{customdata:+.1f}%<extra></extra>"
+                ),
+            )
+        )
         statement_chart.add_hline(y=0, line_color="#363a45", line_width=1)
         statement_chart.update_layout(
             height=300,
@@ -611,7 +939,9 @@ with statements_tab:
         st.plotly_chart(statement_chart, use_container_width=True)
     st.caption("Chart values are shown in millions.")
 
-    tab1, tab2, tab3, tab4 = st.tabs(["Quarterly income", "Quarterly balance sheet", "Quarterly cash flow", "Annual income"])
+    tab1, tab2, tab3, tab4 = st.tabs(
+        ["Quarterly income", "Quarterly balance sheet", "Quarterly cash flow", "Annual income"]
+    )
     with tab1:
         display_statement(q_income, "Quarterly income statement")
     with tab2:
@@ -623,102 +953,319 @@ with statements_tab:
 
 with dcf_tab:
     st.divider()
-    st.header("Future DCF model")
-    latest_revenue = statement_value(annual_income, ["Total Revenue", "Operating Revenue", "Revenue"])
-    latest_operating_income = statement_value(annual_income, ["Operating Income", "Operating Income or Loss"])
-    latest_capex = statement_value(q_cashflow, ["Capital Expenditure", "Capital Expenditures"])
-    latest_cash = first_present(info, "totalCash")
-    latest_debt = first_present(info, "totalDebt")
-    latest_shares = first_present(info, "sharesOutstanding")
-    latest_price = last_close
+    st.header("Reverse DCF · Market-implied growth & CapEx gauge")
 
-    if latest_revenue is None or latest_revenue <= 0:
-        latest_revenue = 1_000_000_000.0
+    # Locked baselines pulled automatically from financial statements & market data
+    rev_s = statement_series(annual_income, ["Total Revenue", "Operating Revenue", "Revenue"])
+    ebit_s = statement_series(annual_income, ["Operating Income", "Operating Income or Loss"])
+    ocf_s = statement_series(
+        annual_cashflow,
+        [
+            "Operating Cash Flow",
+            "Cash Flow From Continuing Operating Activities",
+            "Total Cash From Operating Activities",
+        ],
+    )
+    capex_s = statement_series(annual_cashflow, ["Capital Expenditure", "Capital Expenditures"])
+    da_s = statement_series(
+        annual_cashflow,
+        ["Depreciation And Amortization", "Depreciation Amortization Depletion"],
+    )
+    debt_s = statement_series(annual_balance, ["Total Debt", "Long Term Debt And Capital Lease Obligation"])
+    cash_s = statement_series(
+        annual_balance,
+        ["Cash And Cash Equivalents", "Cash Cash Equivalents And Short Term Investments"],
+    )
+    eq_s = statement_series(
+        annual_balance,
+        ["Stockholders Equity", "Total Equity Gross Minority Interest", "Common Stock Equity"],
+    )
 
-    base_margin = (latest_operating_income / latest_revenue) if latest_operating_income is not None and latest_revenue else 0.20
-    base_margin = float(np.clip(base_margin, -0.50, 0.80))
-    base_capex_pct = abs(latest_capex / latest_revenue) if latest_capex is not None and latest_revenue else 0.05
-    base_capex_pct = float(np.clip(base_capex_pct, 0.0, 0.50))
+    latest_revenue = float(rev_s.iloc[0]) if not rev_s.empty and float(rev_s.iloc[0]) > 0 else 1_000_000_000.0
+    latest_operating_income = float(ebit_s.iloc[0]) if not ebit_s.empty else latest_revenue * 0.20
+    latest_ocf = float(ocf_s.iloc[0]) if not ocf_s.empty else None
+    latest_capex = abs(float(capex_s.iloc[0])) if not capex_s.empty else (
+        abs(statement_value(q_cashflow, ["Capital Expenditure", "Capital Expenditures"]) or 0.0) * 4.0
+    )
+    latest_da = abs(float(da_s.iloc[0])) if not da_s.empty else None
 
-    with st.expander("DCF assumptions — edit these before relying on the result", expanded=True):
-        a1, a2, a3 = st.columns(3)
-        with a1:
-            start_revenue = st.number_input("Starting annual revenue", min_value=1.0, value=float(latest_revenue), step=1_000_000.0, format="%.0f")
-            revenue_growth = st.number_input("Annual revenue growth (%)", min_value=-50.0, max_value=100.0, value=8.0, step=1.0) / 100
-            operating_margin = st.number_input("Operating margin (%)", min_value=-50.0, max_value=80.0, value=float(round(base_margin * 100, 2)), step=1.0) / 100
-        with a2:
-            tax_rate = st.number_input("Tax rate (%)", min_value=0.0, max_value=60.0, value=21.0, step=1.0) / 100
-            da_pct = st.number_input("D&A as % of revenue", min_value=0.0, max_value=50.0, value=4.0, step=0.5) / 100
-            capex_pct = st.number_input("Capital expenditure as % of revenue", min_value=0.0, max_value=50.0, value=float(round(base_capex_pct * 100, 2)), step=0.5) / 100
-        with a3:
-            nwc_pct = st.number_input("Change in NWC as % of incremental revenue", min_value=-50.0, max_value=50.0, value=1.0, step=0.5) / 100
-            wacc = st.number_input("WACC / discount rate (%)", min_value=0.1, max_value=40.0, value=9.0, step=0.5) / 100
-            terminal_growth = st.number_input("Terminal growth rate (%)", min_value=-5.0, max_value=10.0, value=2.5, step=0.25) / 100
-        b1, b2, b3 = st.columns(3)
-        with b1:
-            shares = st.number_input("Diluted shares outstanding", min_value=0.0, value=float(latest_shares or 1_000_000_000), step=1_000_000.0, format="%.0f")
-        with b2:
-            net_debt_default = float(latest_debt or 0) - float(latest_cash or 0)
-            net_debt = st.number_input("Net debt (debt minus cash)", value=net_debt_default, step=100_000_000.0, format="%.0f")
-        with b3:
-            current_share_price = st.number_input("Current share price", min_value=0.0, value=float(latest_price or 0), step=1.0, format="%.2f")
+    latest_cash = float(first_present(info, "totalCash") or (cash_s.iloc[0] if not cash_s.empty else 0.0))
+    latest_debt = float(first_present(info, "totalDebt") or (debt_s.iloc[0] if not debt_s.empty else 0.0))
+    net_debt = latest_debt - latest_cash
+    shares = float(first_present(info, "sharesOutstanding") or 1_000_000_000.0)
+    current_share_price = float(last_close or 0.0)
+
+    # CapEx & Capital Efficiency Gauges
+    capex_to_rev_pct = (latest_capex / latest_revenue * 100.0) if latest_revenue > 0 else np.nan
+    capex_to_ocf_pct = (latest_capex / latest_ocf * 100.0) if latest_ocf and latest_ocf > 0 else np.nan
+
+    capex_yoy_pct = (
+        ((abs(float(capex_s.iloc[0])) / abs(float(capex_s.iloc[1]))) - 1.0) * 100.0
+        if len(capex_s) > 1 and float(capex_s.iloc[1]) != 0
+        else np.nan
+    )
+    rev_yoy_pct = (
+        ((float(rev_s.iloc[0]) / float(rev_s.iloc[1])) - 1.0) * 100.0
+        if len(rev_s) > 1 and float(rev_s.iloc[1]) != 0
+        else np.nan
+    )
+
+    eq_val = float(eq_s.iloc[0]) if not eq_s.empty else np.nan
+    invested_capital = (latest_debt + eq_val - latest_cash) if np.isfinite(eq_val) else np.nan
+    nopat_approx = latest_operating_income * (1.0 - 0.21)
+    roic_pct = (
+        (nopat_approx / invested_capital * 100.0)
+        if np.isfinite(invested_capital) and invested_capital > 0
+        else np.nan
+    )
+
+    g1, g2, g3, g4 = st.columns(4)
+    g1.metric("CapEx / Revenue", f"{capex_to_rev_pct:.1f}%" if np.isfinite(capex_to_rev_pct) else "N/A")
+    g2.metric(
+        "CapEx / Operating cash flow",
+        f"{capex_to_ocf_pct:.1f}%" if np.isfinite(capex_to_ocf_pct) else "N/A",
+    )
+    g3.metric(
+        "CapEx YoY growth",
+        f"{capex_yoy_pct:+.1f}%" if np.isfinite(capex_yoy_pct) else "N/A",
+        delta=f"Rev YoY: {rev_yoy_pct:+.1f}%" if np.isfinite(rev_yoy_pct) else None,
+    )
+    g4.metric("Approx. ROIC (21% tax)", f"{roic_pct:.1f}%" if np.isfinite(roic_pct) else "N/A")
+
+    prev_margin_pct = float(
+        round(float(np.clip(latest_operating_income / latest_revenue, -0.50, 0.80)) * 100.0, 2)
+    )
+    base_capex_pct = float(np.clip(latest_capex / latest_revenue, 0.0, 0.50))
+    da_pct = float(np.clip((latest_da / latest_revenue) if latest_da is not None else 0.04, 0.0, 0.40))
+    tax_rate = 0.21
+    nwc_pct = 0.01
+
+    st.caption(
+        f"Locked market baseline · Price: {fmt_num(current_share_price, currency_symbol)} · "
+        f"Shares: {shares / 1e9:,.2f}B · Net debt: {fmt_large(net_debt, currency_symbol)} · "
+        f"Starting revenue: {fmt_large(latest_revenue, currency_symbol)} · Prev. operating margin: {prev_margin_pct:.2f}%"
+    )
+
+    # Seed margin widget with previous operating margin on ticker change or reset
+    margin_key = f"rdcf_margin_{ticker}"
+    if margin_key not in st.session_state:
+        st.session_state[margin_key] = prev_margin_pct
+
+    # Streamlined 4-Knob Controls
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        wacc = (
+            st.number_input(
+                "Discount rate / WACC (%)",
+                min_value=1.0,
+                max_value=30.0,
+                value=9.0,
+                step=0.5,
+                key=f"rdcf_wacc_{ticker}",
+            )
+            / 100.0
+        )
+    with k2:
+        terminal_growth = (
+            st.number_input(
+                "Terminal growth rate (%)",
+                min_value=-2.0,
+                max_value=8.0,
+                value=2.5,
+                step=0.25,
+                key=f"rdcf_term_{ticker}",
+            )
+            / 100.0
+        )
+    with k3:
+        operating_margin = (
+            st.number_input(
+                "Operating margin (% · defaults to prev.)",
+                min_value=-50.0,
+                max_value=80.0,
+                step=0.5,
+                key=margin_key,
+            )
+            / 100.0
+        )
+        if st.session_state[margin_key] != prev_margin_pct:
+            if st.button("Reset to prev. margin", key=f"reset_margin_{ticker}"):
+                st.session_state[margin_key] = prev_margin_pct
+                st.rerun()
+    with k4:
+        capex_pct = (
+            st.number_input(
+                "Target CapEx (% of rev)",
+                min_value=0.0,
+                max_value=50.0,
+                value=float(round(base_capex_pct * 100.0, 2)),
+                step=0.5,
+                key=f"rdcf_capex_{ticker}",
+            )
+            / 100.0
+        )
 
     if wacc <= terminal_growth:
-        st.error("WACC must be greater than the terminal growth rate.")
+        st.error("Discount rate (WACC) must be greater than the terminal growth rate.")
+    elif current_share_price <= 0 or shares <= 0:
+        st.warning("Valid share price and diluted share count are required to solve the Reverse DCF.")
     else:
-        forecast_rows = []
-        previous_revenue = float(start_revenue)
-        pv_fcfs = 0.0
-        for year in range(1, 6):
-            revenue = previous_revenue * (1 + revenue_growth)
-            ebit = revenue * operating_margin
-            taxes = max(ebit, 0) * tax_rate
-            da = revenue * da_pct
-            capex = revenue * capex_pct
-            change_nwc = (revenue - previous_revenue) * nwc_pct
-            fcf = ebit - taxes + da - capex - change_nwc
-            discount_factor = 1 / ((1 + wacc) ** year)
-            pv_fcf = fcf * discount_factor
-            pv_fcfs += pv_fcf
-            forecast_rows.append({
-                "Forecast year": f"Year {year}",
-                "Revenue": revenue,
-                "Operating income (EBIT)": ebit,
-                "Taxes on EBIT": taxes,
-                "D&A": da,
-                "Capital expenditure": capex,
-                "Change in NWC": change_nwc,
-                "Free cash flow": fcf,
-                "Discount factor": discount_factor,
-                "Present value of FCF": pv_fcf,
-            })
-            previous_revenue = revenue
+        solved_cagr = solve_implied_rev_cagr(
+            target_price=current_share_price,
+            start_rev=latest_revenue,
+            op_margin=operating_margin,
+            tax_rate=tax_rate,
+            da_pct=da_pct,
+            capex_pct=capex_pct,
+            nwc_pct=nwc_pct,
+            wacc=wacc,
+            term_g=terminal_growth,
+            net_debt=net_debt,
+            shares=shares,
+            years=5,
+        )
 
-        terminal_fcf = forecast_rows[-1]["Free cash flow"] * (1 + terminal_growth)
-        terminal_value = terminal_fcf / (wacc - terminal_growth)
-        pv_terminal_value = terminal_value / ((1 + wacc) ** 5)
-        enterprise_value = pv_fcfs + pv_terminal_value
-        equity_value = enterprise_value - net_debt
-        value_per_share = equity_value / shares if shares > 0 else None
-        upside = ((value_per_share / current_share_price) - 1) * 100 if value_per_share is not None and current_share_price > 0 else None
+        if solved_cagr is None:
+            st.warning(
+                "No 5-year revenue CAGR between -50% and +150% matches today's share price under these settings. "
+                "Try adjusting operating margin, CapEx %, or WACC."
+            )
+        else:
+            check_price, enterprise_value, pv_fcfs, pv_terminal_value, forecast_rows = simulate_reverse_dcf(
+                g_rev=solved_cagr,
+                start_rev=latest_revenue,
+                op_margin=operating_margin,
+                tax_rate=tax_rate,
+                da_pct=da_pct,
+                capex_pct=capex_pct,
+                nwc_pct=nwc_pct,
+                wacc=wacc,
+                term_g=terminal_growth,
+                net_debt=net_debt,
+                shares=shares,
+                years=5,
+            )
 
-        dcf_df = pd.DataFrame(forecast_rows).set_index("Forecast year")
-        formatted_dcf = dcf_df.copy()
-        for col in formatted_dcf.columns:
-            if col == "Discount factor":
-                formatted_dcf[col] = formatted_dcf[col].map(lambda x: f"{x:.3f}")
-            else:
-                formatted_dcf[col] = formatted_dcf[col].map(lambda value: format_statement_value(value, col))
-        st.subheader("5-year forecast")
-        st.dataframe(formatted_dcf, use_container_width=True)
+            implied_cagr_pct = solved_cagr * 100.0
+            terminal_share_pct = (pv_terminal_value / enterprise_value * 100.0) if enterprise_value else np.nan
+            growth_gap = (implied_cagr_pct - rev_yoy_pct) if np.isfinite(rev_yoy_pct) else None
 
-        st.subheader("DCF valuation summary")
-        s1, s2, s3, s4 = st.columns(4)
-        s1.metric("PV of forecast cash flows", f"{currency_symbol}{pv_fcfs:,.0f}")
-        s2.metric("PV of terminal value", f"{currency_symbol}{pv_terminal_value:,.0f}")
-        s3.metric("Enterprise value", f"{currency_symbol}{enterprise_value:,.0f}")
-        s4.metric("Equity value", f"{currency_symbol}{equity_value:,.0f}")
-        v1, v2, v3 = st.columns(3)
-        v1.metric("Estimated value per share", f"{currency_symbol}{value_per_share:,.2f}" if value_per_share is not None else "N/A")
-        v2.metric("Current share price", f"{currency_symbol}{current_share_price:,.2f}")
-        v3.metric("Implied upside / downside", f"{upside:+.1f}%" if upside is not None else "N/A")
+            st.subheader("Market-implied valuation summary")
+            s1, s2, s3, s4 = st.columns(4)
+            s1.metric(
+                "Implied 5Y revenue CAGR",
+                f"{implied_cagr_pct:+.2f}%",
+                delta=(
+                    f"{growth_gap:+.1f} pts vs {rev_yoy_pct:+.1f}% YoY"
+                    if growth_gap is not None
+                    else None
+                ),
+                delta_color="inverse",
+            )
+            s2.metric("Implied enterprise value", fmt_large(enterprise_value, currency_symbol))
+            s3.metric("PV of 5Y forecast FCF", fmt_large(pv_fcfs, currency_symbol))
+            s4.metric(
+                "PV of terminal value",
+                fmt_large(pv_terminal_value, currency_symbol),
+                delta=f"{terminal_share_pct:.1f}% of EV" if np.isfinite(terminal_share_pct) else None,
+            )
+
+            # Auto-scaled graph: Implied Revenue, CapEx & Free Cash Flow
+            dcf_raw_df = pd.DataFrame(forecast_rows)
+            years_labels = dcf_raw_df["Forecast year"].tolist()
+
+            scale_divisor, unit_suffix = pick_scale_unit(
+                np.concatenate([
+                    dcf_raw_df["Revenue"].values,
+                    dcf_raw_df["Free cash flow"].values,
+                    dcf_raw_df["Capital expenditure"].values,
+                ])
+            )
+            unit_label = f" ({unit_suffix})" if unit_suffix else ""
+
+            rev_scaled = dcf_raw_df["Revenue"].values / scale_divisor
+            capex_scaled = dcf_raw_df["Capital expenditure"].values / scale_divisor
+            fcf_scaled = dcf_raw_df["Free cash flow"].values / scale_divisor
+
+            st.subheader(f"Implied trajectory chart ({currency_code.strip()}{unit_label})")
+            rdcf_chart = go.Figure()
+            rdcf_chart.add_trace(
+                go.Bar(
+                    x=years_labels,
+                    y=rev_scaled,
+                    name="Implied Revenue",
+                    marker_color="rgba(41, 98, 255, 0.80)",
+                    hovertemplate=(
+                        f"<b>%{{x}}</b><br>Implied Revenue: {currency_symbol}%{{y:,.2f}}{unit_suffix}<extra></extra>"
+                    ),
+                )
+            )
+            rdcf_chart.add_trace(
+                go.Bar(
+                    x=years_labels,
+                    y=fcf_scaled,
+                    name="Implied FCF",
+                    marker_color="rgba(8, 153, 129, 0.80)",
+                    hovertemplate=(
+                        f"<b>%{{x}}</b><br>Implied FCF: {currency_symbol}%{{y:,.2f}}{unit_suffix}<extra></extra>"
+                    ),
+                )
+            )
+            rdcf_chart.add_trace(
+                go.Scatter(
+                    x=years_labels,
+                    y=capex_scaled,
+                    name="Implied CapEx",
+                    mode="lines+markers",
+                    line=dict(color="#f59e0b", width=2.2),
+                    marker=dict(size=7, color="#f59e0b"),
+                    hovertemplate=(
+                        f"<b>%{{x}}</b><br>Implied CapEx: {currency_symbol}%{{y:,.2f}}{unit_suffix}<extra></extra>"
+                    ),
+                )
+            )
+            rdcf_chart.update_layout(
+                barmode="group",
+                height=310,
+                margin=dict(l=8, r=12, t=12, b=8),
+                template="plotly_dark",
+                paper_bgcolor="#1e222d",
+                plot_bgcolor="#131722",
+                xaxis=dict(showgrid=False, tickfont=dict(size=11, color="#9ca3af")),
+                yaxis=dict(
+                    title=f"{currency_code}{unit_label}",
+                    side="right",
+                    showgrid=True,
+                    gridcolor="rgba(42,46,57,0.55)",
+                    tickfont=dict(size=11, color="#9ca3af"),
+                ),
+                legend=dict(
+                    orientation="h",
+                    x=0.01,
+                    y=0.98,
+                    bgcolor="rgba(30,34,45,0.78)",
+                    bordercolor="#2a2e39",
+                    borderwidth=1,
+                    font=dict(size=11),
+                ),
+            )
+            st.plotly_chart(rdcf_chart, use_container_width=True)
+
+            # Data table: Year-by-year Reverse DCF breakdown
+            dcf_df = dcf_raw_df.set_index("Forecast year")
+            formatted_dcf = dcf_df.copy()
+            for col in formatted_dcf.columns:
+                if col == "Discount factor":
+                    formatted_dcf[col] = formatted_dcf[col].map(lambda x: f"{x:.3f}")
+                else:
+                    formatted_dcf[col] = formatted_dcf[col].map(
+                        lambda value: format_statement_value(value, col)
+                    )
+
+            st.subheader("Implied 5-year cash flow table")
+            st.dataframe(formatted_dcf, use_container_width=True)
+            st.caption(
+                f"Solver verification: implied share price {fmt_num(check_price, currency_symbol)} "
+                f"matches current price {fmt_num(current_share_price, currency_symbol)} "
+                f"(using D&A = {da_pct * 100:.1f}% of revenue, tax = 21%, ΔNWC = 1% of ΔRev)."
+            )
